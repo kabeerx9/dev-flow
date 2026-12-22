@@ -1,0 +1,15 @@
+{
+  "claude": {
+    "coordinator": { "agent": "current" },
+    "builder": { "agent": "claude", "family": "anthropic", "model": "claude-opus-5-5" },
+    "qa": { "agent": "claude", "family": "anthropic", "model": "claude-sonnet-5-5", "effort": "medium" },
+    "reviewer": { "agent": "codex", "family": "openai", "model": "gpt-6.2-sol", "effort": "medium", "effort_risky": "high" }
+  },
+  "gemini": {
+    "coordinator": { "agent": "current" },
+    "builder": { "agent": "subagent", "family": "google", "model": "inherit" },
+    "qa": { "agent": "subagent", "family": "google", "model": "flash" },
+    "advisor": { "agent": "subagent", "type": "research", "family": "google", "model": "Gemini Carbon (High)" },
+    "reviewer": { "agent": "codex", "family": "openai", "model": "gpt-6.2-sol", "effort": "medium", "effort_risky": "high" }
+  }
+}

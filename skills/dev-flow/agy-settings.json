@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "allow": [
+      "command(git)",
+      "command(pnpm)",
+      "command(npm)",
+      "command(yarn)",
+      "command(bun)",
+      "command(node)",
+      "command(go)",
+      "command(python3)",
+      "command(pytest)",
+      "command(ruff)",
+      "command(cargo)",
+      "command(flutter)",
+      "command(dart)",
+      "command(swift)",
+      "command(gradle)",
+      "command(curl)",
+      "command(docker)",
+      "command(psql)",
+      "command(sqlite3)",
+      "command(redis-cli)",
+      "command(argent)",
+      "command(jq)",
+      "command(ls)",
+      "command(cat)",
+      "command(grep)",
+      "command(rg)",
+      "command(sed)",
+      "command(head)",
+      "command(tail)",
+      "command(wc)",
+      "command(find)",
+      "command(mkdir)",
+      "command(~/.agents/skills/dev-flow/bin/gate)"
+    ]
+  }
+}

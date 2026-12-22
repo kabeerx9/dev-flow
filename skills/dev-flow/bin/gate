@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Generic pre-review gate: static checks and tests on committed branch files.
+# Supports single repos and monorepos (checks nearest manifest dir per changed file, falling back to repo root).
+# usage: gate <repo path> <base branch>
+# exit 0 = pass, 1 = a check failed, 2 = bad usage, 3 = no gate for this repo, 4 = nothing committed
+set -uo pipefail
+
+repo="${1:-}"; base="${2:-}"
+[ -n "$repo" ] && [ -n "$base" ] || { echo "usage: gate <repo path> <base branch>" >&2; exit 2; }
+cd "$repo" || exit 2
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$root" || exit 2
+name="$(basename "$root")"
+
+fail=0
+ran=0
+step() { ran=1; echo; echo "== $*"; "$@" || { echo "FAILED: $*"; fail=1; }; }
+
+changed() { git diff --name-only "$base"...HEAD 2>/dev/null | sort -u; }
+
+changed_list="$(changed)"
+if [ -z "$changed_list" ]; then
+  echo "gate: no commits on this branch against '$base'. Commit your task files, then run the gate."
+  exit 4
+fi
+
+# Allow a repo to provide its own executable gate override.
+if [ -x ".flow/gate" ]; then
+  exec ./.flow/gate "$root" "$base"
+fi
+
+has_manifest() {
+  local d="$1"
+  [ -f "$d/package.json" ] || [ -f "$d/go.mod" ] || [ -f "$d/pyproject.toml" ] || \
+  [ -f "$d/manage.py" ] || [ -f "$d/requirements.txt" ] || [ -f "$d/Cargo.toml" ] || \
+  [ -f "$d/pubspec.yaml" ] || [ -f "$d/Package.swift" ] || \
+  [ -f "$d/build.gradle" ] || [ -f "$d/build.gradle.kts" ] || [ -x "$d/gradlew" ]
+}
+
+# Find nearest manifest directory for each changed file.
+target_dirs=()
+add_dir() {
+  local d="$1"
+  local existing
+  for existing in "${target_dirs[@]:-}"; do
+    [ "$existing" = "$d" ] && return 0
+  done
+  target_dirs+=("$d")
+}
+
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  dir="$(dirname "$f")"
+  while [ "$dir" != "." ] && [ "$dir" != "/" ]; do
+    if has_manifest "$dir"; then
+      add_dir "$dir"
+      break
+    fi
+    dir="$(dirname "$dir")"
+  done
+  if [ "$dir" = "." ] && has_manifest "."; then
+    add_dir "."
+  fi
+done <<< "$changed_list"
+
+[ "${#target_dirs[@]}" -eq 0 ] && has_manifest "." && add_dir "."
+
+check_dir() {
+  local rel_dir="$1"
+  local abs_dir="$root"
+  [ "$rel_dir" != "." ] && abs_dir="$root/$rel_dir"
+
+  echo
+  echo "### checking $rel_dir"
+  cd "$abs_dir" || return 0
+
+  # Collect committed files relative to this directory.
+  local dir_files=()
+  local f sub
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ "$rel_dir" = "." ]; then
+      [ -f "$f" ] && dir_files+=("$f")
+    elif [[ "$f" == "$rel_dir/"* ]]; then
+      sub="${f#"$rel_dir"/}"
+      [ -f "$sub" ] && dir_files+=("$sub")
+    fi
+  done <<< "$changed_list"
+
+  # 1. JS / TS
+  if [ -f package.json ]; then
+    local pm="npm"
+    if [ -f pnpm-lock.yaml ] || [ -f "$root/pnpm-lock.yaml" ]; then
+      command -v pnpm >/dev/null 2>&1 && pm="pnpm"
+    elif [ -f yarn.lock ] || [ -f "$root/yarn.lock" ]; then
+      command -v yarn >/dev/null 2>&1 && pm="yarn"
+    elif [ -f bun.lock ] || [ -f bun.lockb ] || [ -f "$root/bun.lock" ] || [ -f "$root/bun.lockb" ]; then
+      command -v bun >/dev/null 2>&1 && pm="bun"
+    fi
+
+    has_script() {
+      node -e '
+        const fs = require("fs");
+        const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        process.exit(p.scripts && Object.prototype.hasOwnProperty.call(p.scripts, process.argv[1]) ? 0 : 1);
+      ' "$1" 2>/dev/null
+    }
+
+    run_script() {
+      local script="$1"
+      shift
+      if [ "$pm" = "npm" ]; then
+        if [ "$#" -gt 0 ]; then CI=1 npm run "$script" -- "$@"
+        else CI=1 npm run "$script"
+        fi
+      else
+        CI=1 "$pm" "$script" "$@"
+      fi
+    }
+
+    local tsc_bin=""
+    [ -x node_modules/.bin/tsc ] && tsc_bin="./node_modules/.bin/tsc"
+    [ -z "$tsc_bin" ] && [ -x "$root/node_modules/.bin/tsc" ] && tsc_bin="$root/node_modules/.bin/tsc"
+
+    local eslint_bin=""
+    [ -x node_modules/.bin/eslint ] && eslint_bin="./node_modules/.bin/eslint"
+    [ -z "$eslint_bin" ] && [ -x "$root/node_modules/.bin/eslint" ] && eslint_bin="$root/node_modules/.bin/eslint"
+
+    if has_script typecheck; then
+      step run_script typecheck
+    elif has_script "type-check"; then
+      step run_script "type-check"
+    elif has_script "check-types"; then
+      step run_script "check-types"
+    elif [ -f tsconfig.json ] && [ -n "$tsc_bin" ]; then
+      step "$tsc_bin" --noEmit
+    fi
+
+    local ts_files=()
+    for f in "${dir_files[@]:-}"; do
+      [[ "$f" =~ \.(ts|tsx|js|jsx|mjs|cjs)$ ]] && ts_files+=("$f")
+    done
+
+    if [ "${#ts_files[@]}" -gt 0 ]; then
+      if [ -n "$eslint_bin" ] && { has_script lint || has_script "lint:errors"; }; then
+        step "$eslint_bin" --max-warnings=-1 "${ts_files[@]}"
+      elif has_script lint; then
+        step run_script lint
+      fi
+    fi
+
+    if has_script "test:once"; then
+      if [ "${#ts_files[@]}" -gt 0 ]; then
+        step run_script "test:once" --findRelatedTests "${ts_files[@]}"
+      fi
+    elif has_script "test:ci"; then
+      step run_script "test:ci"
+    elif has_script test; then
+      if ! grep -q 'no test specified' package.json; then
+        step run_script test
+      fi
+    fi
+  fi
+
+  # 2. Go
+  if [ -f go.mod ]; then
+    step go build ./...
+    step go vet ./...
+    step go test ./...
+  fi
+
+  # 3. Python
+  if [ -f pyproject.toml ] || [ -f manage.py ] || [ -f requirements.txt ] || [ -f setup.py ]; then
+    local py="python3"
+    [ -x .venv/bin/python ] && py=".venv/bin/python"
+    [ -x venv/bin/python ] && py="venv/bin/python"
+    [ -x "$root/.venv/bin/python" ] && [ "$py" = "python3" ] && py="$root/.venv/bin/python"
+
+    local py_files=()
+    for f in "${dir_files[@]:-}"; do
+      [[ "$f" == *.py ]] && py_files+=("$f")
+    done
+
+    if [ "${#py_files[@]}" -gt 0 ]; then
+      step "$py" -m py_compile "${py_files[@]}"
+      if [ -x .venv/bin/ruff ]; then
+        step .venv/bin/ruff check "${py_files[@]}"
+      elif command -v ruff >/dev/null 2>&1; then
+        step ruff check "${py_files[@]}"
+      fi
+    fi
+
+    if [ -x .venv/bin/pytest ]; then
+      step .venv/bin/pytest -q
+    elif command -v pytest >/dev/null 2>&1 && { [ -d tests ] || [ -d test ] || grep -q 'pytest' pyproject.toml 2>/dev/null; }; then
+      step pytest -q
+    fi
+  fi
+
+  # 4. Rust
+  if [ -f Cargo.toml ]; then
+    step cargo check --all-targets
+    step cargo test
+  fi
+
+  # 5. Flutter / Dart
+  if [ -f pubspec.yaml ]; then
+    if command -v flutter >/dev/null 2>&1; then
+      step flutter analyze
+      [ -d test ] && step flutter test
+    elif command -v dart >/dev/null 2>&1; then
+      step dart analyze
+      [ -d test ] && step dart test
+    fi
+  fi
+
+  # 6. Gradle (Android / Kotlin / Java)
+  if [ -x ./gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+    local gradle_cmd=""
+    [ -x ./gradlew ] && gradle_cmd="./gradlew"
+    [ -z "$gradle_cmd" ] && [ -x "$root/gradlew" ] && gradle_cmd="$root/gradlew"
+    [ -z "$gradle_cmd" ] && command -v gradle >/dev/null 2>&1 && gradle_cmd="gradle"
+    if [ -n "$gradle_cmd" ]; then
+      if grep -Eq 'com\.android\.(application|library)' build.gradle build.gradle.kts app/build.gradle app/build.gradle.kts 2>/dev/null; then
+        step "$gradle_cmd" testDebugUnitTest
+      else
+        step "$gradle_cmd" test
+      fi
+    fi
+  fi
+
+  # 7. Swift Package
+  if [ -f Package.swift ] && command -v swift >/dev/null 2>&1; then
+    step swift build
+    step swift test
+  fi
+
+  cd "$root" || true
+}
+
+for d in "${target_dirs[@]:-}"; do
+  check_dir "$d"
+done
+
+# Monorepo fallback: if touched sub-packages had no runnable checks, try root.
+if [ "$ran" -eq 0 ] && has_manifest "."; then
+  already_root=0
+  for d in "${target_dirs[@]:-}"; do
+    [ "$d" = "." ] && already_root=1
+  done
+  [ "$already_root" -eq 0 ] && check_dir "."
+fi
+
+if [ "$ran" -eq 0 ]; then
+  echo "gate: no gate defined for '$name'. Run this repo's own static checks and tests and paste the output in your report."
+  exit 3
+fi
+
+echo
+[ "$fail" -eq 0 ] && echo "GATE PASS ($name vs $base)" || echo "GATE FAIL ($name vs $base). If every failure is in a file you did not touch, report it to the coordinator as pre-existing."
+exit "$fail"
